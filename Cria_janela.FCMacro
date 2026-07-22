@@ -1,0 +1,25 @@
+# -*- coding: utf-8 -*-
+
+# Macro Begin: /home/user/.local/share/FreeCAD/Macro/Cria_janela.FCMacro +++++++++++++++++++++++++++++++++++++++++++++++++
+import FreeCAD
+import Arch
+import math, FreeCAD, Arch, DraftGeomUtils, WorkingPlane
+doc = App.ActiveDocument
+sheet = doc.Spreadsheet
+condicao = App.ActiveDocument.Spreadsheet.getContents('FreeCoolingYN')
+# Gui.runCommand('Std_DlgMacroRecord',0)
+# Gui.Selection.addSelection('Unnamed','Wall','Face3',9100,1116.45,1220.98)
+# Gui.runCommand('Arch_Window',0)
+# Gui.Selection.clearSelection()
+wp = WorkingPlane.get_working_plane()
+face = FreeCAD.ActiveDocument.Wall.Shape.Faces[2]
+pl = DraftGeomUtils.placement_from_face(face, vec_z = wp.axis)
+pl.Base = FreeCAD.Vector(9100.0, sheet.Largura - sheet.Freecooling_largura, 2800.0-sheet.Freecooling_altura)
+win = Arch.makeWindowPreset('Fixed', width=sheet.Freecooling_largura, height=sheet.Freecooling_altura, h1=50.0, h2=50.0, h3=50.0, w1=100.0, w2=50.0, o1=0.0, o2=50.0, placement=pl)
+# win = Arch.makeWindow(preset='WINDOW', width=sheet.Freecooling_largura, height=sheet.Freecooling_altura)
+win.Label = "Janela_Freecooling"
+win.Hosts = [FreeCAD.ActiveDocument.Wall]
+
+App.activeDocument().recompute(None,True,True)
+
+# Macro End: /home/user/.local/share/FreeCAD/Macro/Cria_janela.FCMacro +++++++++++++++++++++++++++++++++++++++++++++++++

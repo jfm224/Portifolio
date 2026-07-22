@@ -1,0 +1,37 @@
+# -*- coding: utf-8 -*-
+
+# Macro Begin: /home/user/.local/share/FreeCAD/Macro/Coloca_Placas_Cimenticias.FCMacro +++++++++++++++++++++++++++++++++++++++++++++++++
+import FreeCAD
+import PartDesignGui
+import BimSlab
+import Arch
+import gui_orthoarray
+import Draft
+# Muito ruim capturar as macros, melhor escrever...
+# Gui.runCommand('Std_DlgMacroRecord',0)
+# Gui.Selection.addSelection('DataCenter001','BuildingPart')
+### Begin command Std_Workbench
+# Gui.activateWorkbench("BIMWorkbench")
+### End command Std_Workbench
+### Begin command BIM_Slab
+s = Arch.makeStructure(FreeCAD.ActiveDocument.BuildingPart,height=200)
+s.Label = "Laje"
+s.IfcType = "Slab"
+s.Normal = FreeCAD.Vector(0,0,-1)
+### End command BIM_Slab
+# Gui.Selection.clearSelection()
+# Gui.Selection.addSelection('DataCenter001','Structure001')
+
+FreeCAD.getDocument('DataCenter001').getObject('Structure001').Width = '480 mm'
+
+FreeCAD.getDocument('DataCenter001').getObject('Structure001').Length = '480 mm'
+
+# Gui.Selection.clearSelection()
+# Gui.Selection.addSelection('DataCenter001','Structure001')
+# Gui.runCommand('Draft_OrthoArray',0)
+_obj_ = Draft.make_ortho_array(App.ActiveDocument.Structure001, v_x=FreeCAD.Vector(100.0, 0.0, 0.0), v_y=FreeCAD.Vector(0.0, 100.0, 0.0), v_z=FreeCAD.Vector(0.0, 0.0, 100.0), n_x=18, n_y=8, n_z=1, use_link=True)
+# Gui.Selection.addSelection('DataCenter001','Array')
+_obj_.Fuse = False
+Draft.autogroup(_obj_)
+App.ActiveDocument.recompute()
+# Macro End: /home/user/.local/share/FreeCAD/Macro/Coloca_Placas_Cimenticias.FCMacro +++++++++++++++++++++++++++++++++++++++++++++++++
