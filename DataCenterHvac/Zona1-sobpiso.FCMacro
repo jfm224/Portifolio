@@ -1,0 +1,121 @@
+import FreeCAD as App
+import Part
+import math
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE PROJETO - ZONA 1 (NFPA 75 / NFPA 2001 / NFPA 76)
+# ==============================================================================
+PE_DIREITO_MM = 3000.0        # Altura livre do piso elevado até a laje de teto (mm)
+AGENTE = "FK-5-1-12"          # Opções: "FK-5-1-12" (Novec 1230) ou "HFC-227ea" (FM-200)
+CONCENTRACAO_PCT = 5.3        # 5.3% para FK-5-1-12 | 7.9% para HFC-227ea (Classe C)
+TEMP_MIN_C = 20.0             # Temperatura mínima de projeto da sala (°C)
+COBERTURA_BICO_M = 6.0        # Espaçamento máximo da grade de difusores (ex: 6.0m x 6.0m)
+ESPACAMENTO_VESDA_M = 5.0     # Espaçamento entre furos de amostragem VESDA (NFPA 76: ~25-36m²/furo)
+
+sel = App.Gui.Selection.getSelectionEx()
+if not sel:
+    App.Console.PrintError("Selecione a laje ou uma placa do piso para obter o perímetro da Zona 1.\n")
+else:
+    # Obtém a bounding box e área a partir da seleção ou dos grupos do piso elevado
+    grupo_int = doc.getObject("Placas_Inteiras_600x600")
+    grupo_rec = doc.getObject("Placas_Recortadas")
+    grupo_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+
+    shapes = []
+    for g in [grupo_int, grupo_rec, grupo_perf]:
+        if g:
+            shapes.extend([o.Shape for o in g.Group])
+
+    if shapes:
+        comp = Part.makeCompound(shapes)
+        bbox = comp.BoundBox
+        area_m2 = sum(s.Area for s in shapes) / 2e6  # ~Área da face superior (m²)
+        z_base = bbox.ZMax
+    else:
+        s = sel[0].SubObjects[0] if sel[0].HasSubObjects else sel[0].Object.Shape
+        bbox = s.BoundBox
+        area_m2 = (bbox.XLength * bbox.YLength) / 1e6
+        z_base = bbox.ZMax
+
+    z_teto = z_base + PE_DIREITO_MM
+    vol_m3 = area_m2 * (PE_DIREITO_MM / 1000.0)
+
+    # Cálculo NFPA 2001: W = (V / S) * (C / (100 - C))
+    if AGENTE == "FK-5-1-12":
+        S = 0.0664 + 0.0002741 * TEMP_MIN_C  # Vaporização específica (m³/kg)
+    else:
+        S = 0.1269 + 0.0005131 * TEMP_MIN_C  # HFC-227ea (m³/kg)
+
+    massa_kg = (vol_m3 / S) * (CONCENTRACAO_PCT / (100.0 - CONCENTRACAO_PCT))
+
+    grupo_z1 = doc.addObject("App::DocumentObjectGroup", "Incendio_Zona1_Ambiente")
+
+    # 1. Distribuição dos Bicos Difusores no Teto (IfcFireSuppressionTerminal)
+    step_bico = COBERTURA_BICO_M * 1000.0
+    nx = max(1, math.ceil(bbox.XLength / step_bico))
+    ny = max(1, math.ceil(bbox.YLength / step_bico))
+    dx = bbox.XLength / nx
+    dy = bbox.YLength / ny
+
+    bicos = []
+    for i in range(nx):
+        for j in range(ny):
+            bx = bbox.XMin + (i + 0.5) * dx
+            by = bbox.YMin + (j + 0.5) * dy
+            # Geometria: flange + corpo do difusor 360°
+            corpo = Part.makeCylinder(45.0, 120.0, App.Vector(bx, by, z_teto - 120.0))
+            flange = Part.makeCylinder(75.0, 15.0, App.Vector(bx, by, z_teto - 15.0))
+            bico = doc.addObject("Part::Feature", f"Difusor_Z1_{len(bicos)+1:02d}")
+            bico.Shape = corpo.fuse(flange)
+            if App.GuiUp:
+                bico.ViewObject.ShapeColor = (0.85, 0.15, 0.15)  # Vermelho incêndio
+            grupo_z1.addObject(bico)
+            bicos.append((bx, by))
+
+    # 2. Tubulação de Aspiração VESDA no Teto (DN25 / Ø25mm)
+    step_v = ESPACAMENTO_VESDA_M * 1000.0
+    n_ramais = max(1, math.ceil(bbox.YLength / step_v))
+    dy_v = bbox.YLength / n_ramais
+    z_vesda = z_teto - 50.0
+
+    # Coletor principal ao longo de XMin + 300mm
+    x_col = bbox.XMin + 300.0
+    col_vesda = Part.makeCylinder(12.5, bbox.YLength - 400.0, App.Vector(x_col, bbox.YMin + 200.0, z_vesda), App.Vector(0, 1, 0))
+    obj_col = doc.addObject("Part::Feature", "VESDA_Z1_Coletor")
+    obj_col.Shape = col_vesda
+    if App.GuiUp:
+        obj_col.ViewObject.ShapeColor = (0.95, 0.45, 0.10)  # Laranja aspiração
+    grupo_z1.addObject(obj_col)
+
+    for r in range(n_ramais):
+        ry = bbox.YMin + (r + 0.5) * dy_v
+        ramal = Part.makeCylinder(12.5, bbox.XLength - 600.0, App.Vector(x_col, ry, z_vesda), App.Vector(1, 0, 0))
+        obj_r = doc.addObject("Part::Feature", f"VESDA_Z1_Ramal_{r+1:02d}")
+        obj_r.Shape = ramal
+        if App.GuiUp:
+            obj_r.ViewObject.ShapeColor = (0.95, 0.45, 0.10)
+        grupo_z1.addObject(obj_r)
+
+    # 3. Planilha de Dimensionamento NFPA 2001 - Zona 1
+    sheet = doc.getObject("Calc_Incendio_NFPA") or doc.addObject("Spreadsheet::Sheet", "Calc_Incendio_NFPA")
+    sheet.set("A1", "ZONA 1 - AMBIENTE PRINCIPAL (NFPA 2001)")
+    sheet.set("A2", "Agente Limpo")
+    sheet.set("B2", AGENTE)
+    sheet.set("A3", "Area Protegida (m2)")
+    sheet.set("B3", f"{area_m2:.2f}")
+    sheet.set("A4", "Pe-Direito Livre (m)")
+    sheet.set("B4", f"{PE_DIREITO_MM/1000.0:.2f}")
+    sheet.set("A5", "Volume Liquido Z1 (m3)")
+    sheet.set("B5", "=B3*B4")
+    sheet.set("A6", "Concentracao Projeto (%)")
+    sheet.set("B6", f"{CONCENTRACAO_PCT:.1f}")
+    sheet.set("A7", "Massa Agente Z1 (kg)")
+    sheet.set("B7", f"{massa_kg:.2f}")
+    sheet.set("A8", "Qtd Bicos Difusores Z1")
+    sheet.set("B8", str(len(bicos)))
+
+    doc.recompute()
+    App.Console.PrintMessage(f"Zona 1 gerada: {vol_m3:.2f} m³ | {massa_kg:.2f} kg de {AGENTE} | {len(bicos)} bicos.\n")
+    

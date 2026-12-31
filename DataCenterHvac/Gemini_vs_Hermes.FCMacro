@@ -1,0 +1,210 @@
+import FreeCAD as App
+import Part
+import Draft
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# CONFIGURAÇÕES DO PISO ELEVADO E FILTRO IFC
+# ==============================================================================
+TILE_W = 600.0
+TILE_L = 600.0
+TILE_H = 40.0
+GAP = 2.0
+GERAR_TAGS_3D = True
+
+# Opcional: Insira os GlobalIds das paredes limitadoras (ex: ["2O2Fr$t4X7Zf8NOew3FLOH"])
+# Se deixar vazia [], o script usará as paredes selecionadas na interface.
+TARGET_GLOBAL_IDS = []
+
+
+def get_global_id(obj):
+    """Extrai o GlobalId de objetos Native IFC ou BIM/Arch legados."""
+    if hasattr(obj, "GlobalId") and obj.GlobalId:
+        return obj.GlobalId
+    if hasattr(obj, "IfcData") and isinstance(obj.IfcData, dict):
+        return obj.IfcData.get("GlobalId", "")
+    return ""
+
+
+def get_wall_footprint(wall_obj, z_level):
+    """Extrai a seção horizontal 2D da parede na cota z_level."""
+    shape = wall_obj.Shape
+    bbox = shape.BoundBox
+    
+    # Se a parede cruza o nível do piso, faz uma seção transversal (slice) exata
+    if bbox.ZMin <= z_level <= bbox.ZMax:
+        wires = shape.slice(App.Vector(0, 0, 1), z_level)
+        if wires:
+            faces = [Part.Face(w) for w in wires if w.isClosed()]
+            if faces:
+                fused = faces[0]
+                for f in faces[1:]:
+                    fused = fused.fuse(f)
+                return fused
+
+    # Fallback: projeta a face inferior da parede no plano z_level
+    lowest_face = min(shape.Faces, key=lambda f: f.BoundBox.ZMin)
+    proj = lowest_face.copy()
+    proj.translate(App.Vector(0, 0, z_level - proj.BoundBox.ZMin))
+    return proj
+
+
+# ==============================================================================
+# 1. IDENTIFICAÇÃO DA LAJE E DAS PAREDES LIMITADORAS
+# ==============================================================================
+sel_ex = App.Gui.Selection.getSelectionEx()
+base_face = None
+walls = []
+
+for s in sel_ex:
+    obj = s.Object
+    ifc_type = getattr(obj, "IfcType", "")
+    
+    # Verifica se o usuário selecionou uma sub-face específica da laje
+    if s.HasSubObjects and isinstance(s.SubObjects[0], Part.Face):
+        # Se for face horizontal, assume como plano do piso
+        if abs(s.SubObjects[0].normalAt(0, 0).z) > 0.9:
+            base_face = s.SubObjects[0]
+            continue
+
+    # Identifica se o objeto é uma parede (IfcWall / Arch Wall)
+    if "Wall" in ifc_type or obj.Name.startswith("Wall"):
+        walls.append(obj)
+    elif base_face is None and ("Slab" in ifc_type or "Floor" in ifc_type or hasattr(obj, "Shape")):
+        # Pega automaticamente a face superior do objeto de piso/laje selecionado
+        base_face = max(obj.Shape.Faces, key=lambda f: f.BoundBox.ZMax)
+
+# Se TARGET_GLOBAL_IDS foi preenchido, busca as paredes no documento pelo GlobalId
+if TARGET_GLOBAL_IDS:
+    walls = [o for o in doc.Objects if get_global_id(o) in TARGET_GLOBAL_IDS]
+
+if base_face is None or not walls:
+    App.Console.PrintError(
+        "Erro: Selecione a face superior da laje e as paredes limitadoras (ou informe TARGET_GLOBAL_IDS).\n"
+    )
+else:
+    z_piso = base_face.BoundBox.ZMax
+    
+    # ==========================================================================
+    # 2. RECORTE DA ÁREA ÚTIL PELAS PAREDES LIMITADORAS
+    # ==========================================================================
+    area_util = base_face.copy()
+    area_util.translate(App.Vector(0, 0, z_piso - area_util.BoundBox.ZMin))
+    
+    for w in walls:
+        pegada_parede = get_wall_footprint(w, z_piso + 1.0)  # +1mm acima da laje para corte limpo
+        if pegada_parede:
+            pegada_parede.translate(App.Vector(0, 0, z_piso - pegada_parede.BoundBox.ZMin))
+            area_util = area_util.cut(pegada_parede)
+
+    # Caso o corte da laje externa gere sobras fora do perímetro das paredes,
+    # mantém apenas a face interna (ou a face que contém o centroide do conjunto de paredes)
+    if len(area_util.Faces) > 1:
+        # Calcula o centroide geométrico do conjunto de paredes limitadoras
+        wall_compound = Part.makeCompound([w.Shape for w in walls])
+        centro_sala = wall_compound.BoundBox.Center
+        ponto_ref = App.Vector(centro_sala.x, centro_sala.y, z_piso)
+        
+        face_interna = None
+        for f in area_util.Faces:
+            if f.isInside(ponto_ref, 1.0, True):
+                face_interna = f
+                break
+        # Se o ambiente for em L/U e o centroide cair fora, pega a maior face resultante
+        area_util = face_interna if face_interna else max(area_util.Faces, key=lambda f: f.Area)
+
+ # ==========================================================================
+    # 3. PAGINAÇÃO DAS PLACAS (600x600) E CONSOLIDAÇÃO DA LISTA (CORRIGIDO)
+    # ==========================================================================
+    bbox = area_util.BoundBox
+    step_x = TILE_W + GAP
+    step_y = TILE_L + GAP
+    area_inteira = TILE_W * TILE_L
+
+    grupo_inteiras = doc.addObject("App::DocumentObjectGroup", "Placas_Inteiras_600x600")
+    grupo_recortes = doc.addObject("App::DocumentObjectGroup", "Placas_Recortadas")
+    if GERAR_TAGS_3D:
+        grupo_tags = doc.addObject("App::DocumentObjectGroup", "Tags_Recortes")
+
+    inteiras = []
+    recortes = []
+
+    x = bbox.XMin
+    while x < bbox.XMax:
+        y = bbox.YMin
+        while y < bbox.YMax:
+            placa_2d = Part.makePlane(TILE_W, TILE_L, App.Vector(x, y, z_piso))
+            intersecao = placa_2d.common(area_util)
+            
+            # Extrai cada Part.Face real de dentro do Part.Compound
+            for sub_face in intersecao.Faces:
+                if sub_face.Area > 1.0:
+                    if abs(sub_face.Area - area_inteira) < 1.0:
+                        inteiras.append(sub_face)
+                    else:
+                        recortes.append(sub_face)
+            y += step_y
+        x += step_x
+
+    for i, face in enumerate(inteiras, start=1):
+        obj = doc.addObject("Part::Feature", f"Inteira_{i:03d}")
+        obj.Shape = face.extrude(App.Vector(0, 0, TILE_H))
+        grupo_inteiras.addObject(obj)
+
+    sheet = doc.addObject("Spreadsheet::Sheet", "Lista_de_Corte_Piso")
+    sheet.set("A1", "Item / ID")
+    sheet.set("B1", "Tipo")
+    sheet.set("C1", "Qtd")
+    sheet.set("D1", "Largura_X_mm")
+    sheet.set("E1", "Comprimento_Y_mm")
+    sheet.set("F1", "Area_Unit_m2")
+    sheet.set("G1", "Area_Total_m2")
+
+    qtd_int = len(inteiras)
+    sheet.set("A2", "PLACA_PADRAO")
+    sheet.set("B2", "Inteira")
+    sheet.set("C2", str(qtd_int))
+    sheet.set("D2", f"{TILE_W:.1f}")
+    sheet.set("E2", f"{TILE_L:.1f}")
+    sheet.set("F2", f"{area_inteira / 1e6:.4f}")
+    sheet.set("G2", "=C2*F2")
+
+    row = 3
+    for idx, face in enumerate(recortes, start=1):
+        tag_id = f"R{idx:02d}"
+        solido = face.extrude(App.Vector(0, 0, TILE_H))
+        
+        obj = doc.addObject("Part::Feature", f"Recorte_{tag_id}")
+        obj.Shape = solido
+        if App.GuiUp:
+            obj.ViewObject.ShapeColor = (0.95, 0.65, 0.20)
+        grupo_recortes.addObject(obj)
+
+        if GERAR_TAGS_3D:
+            # Agora 'face' é garantidamente um Part.Face e possui CenterOfMass
+            centro = face.CenterOfMass
+            pos_texto = App.Vector(centro.x - 40, centro.y - 20, z_piso + TILE_H + 2.0)
+            txt = Draft.make_text([tag_id], placement=App.Placement(pos_texto, App.Rotation()))
+            if App.GuiUp:
+                txt.ViewObject.FontSize = 80.0
+            grupo_tags.addObject(txt)
+
+        p_bbox = face.BoundBox
+        sheet.set(f"A{row}", tag_id)
+        sheet.set(f"B{row}", "Recorte")
+        sheet.set(f"C{row}", "1")
+        sheet.set(f"D{row}", f"{p_bbox.XLength:.1f}")
+        sheet.set(f"E{row}", f"{p_bbox.YLength:.1f}")
+        sheet.set(f"F{row}", f"{face.Area / 1e6:.4f}")
+        sheet.set(f"G{row}", f"=C{row}*F{row}")
+        row += 1
+
+    sheet.set(f"A{row}", "TOTAL GERAL")
+    sheet.set(f"C{row}", f"=sum(C2:C{row-1})")
+    sheet.set(f"G{row}", f"=sum(G2:G{row-1})")
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"Concluído: {len(walls)} paredes processadas | {qtd_int} inteiras + {len(recortes)} recortes.\n"
+    )

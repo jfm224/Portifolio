@@ -1,0 +1,171 @@
+import FreeCAD as App
+import Part
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE INFRAESTRUTURA ELÉTRICA E DADOS (TIA-942 / NBR 5410)
+# ==============================================================================
+# 1. Eletrocalha Aérea de Dados (sobre cada fileira de racks)
+CALHA_LARGURA_MM = 300.0        # Largura da calha (ex: 200, 300 ou 400 mm)
+CALHA_ALTURA_MM = 75.0          # Altura da aba lateral (ex: 50, 75 ou 100 mm)
+CALHA_ESP_CHAPA_MM = 2.0        # Espessura da chapa
+ALTURA_SOBRE_RACK_MM = 350.0    # Distância livre entre o topo do rack e o fundo da calha
+
+# 2. Eletrodutos de Energia Redundante (Circuito A e Circuito B) no Plenum
+ALTURA_PLENUM_MM = 600.0        # Deve coincidir com a altura livre sob o piso elevado
+DIAM_ELETRODUTO_MM = 40.0       # Diâmetro externo do eletroduto (ex: 1.1/4" ~ 40 mm)
+SEPARACAO_CIRCUITOS_MM = 150.0  # Afastamento entre eletroduto Circuito A e Circuito B
+
+grupo_racks = doc.getObject("Racks_TI_42U")
+grupo_int = doc.getObject("Placas_Inteiras_600x600")
+
+if not grupo_racks or not grupo_racks.Group:
+    App.Console.PrintError("Gere primeiro as fileiras de racks (Racks_TI_42U) antes de rodar esta macro.\n")
+else:
+    # Filtra apenas racks válidos com Shape
+    racks = [o for o in grupo_racks.Group if hasattr(o, "Shape") and not o.Shape.isNull()]
+
+    # Agrupa racks por fileira usando a coordenada Y do centro (tolerância de 100 mm)
+    fileiras = {}
+    for r in racks:
+        cy = round(r.Shape.BoundBox.Center.y / 100.0) * 100.0
+        fileiras.setdefault(cy, []).append(r)
+
+    z_piso = min(r.Shape.BoundBox.ZMin for r in racks)
+    z_topo_rack = max(r.Shape.BoundBox.ZMax for r in racks)
+    z_calha = z_topo_rack + ALTURA_SOBRE_RACK_MM
+    z_laje = z_piso - ALTURA_PLENUM_MM
+    z_eletroduto = z_laje + (DIAM_ELETRODUTO_MM / 2.0) + 30.0  # Apoiado sobre suportes no plenum
+
+    grupo_calhas = doc.addObject("App::DocumentObjectGroup", "Eletrocalhas_Dados_Aereas")
+    grupo_dutos = doc.addObject("App::DocumentObjectGroup", "Eletrodutos_Forca_Plenum")
+
+    total_calha_m = 0.0
+    total_eletroduto_m = 0.0
+    qtd_subidas = 0
+
+    def criar_perfil_u(comprimento_x, largura_y, altura_z, esp, origem):
+        """Gera a geometria real em perfil U da eletrocalha."""
+        externo = Part.makeBox(comprimento_x, largura_y, altura_z, origem)
+        interno = Part.makeBox(
+            comprimento_x,
+            largura_y - 2.0 * esp,
+            altura_z - esp,
+            App.Vector(origem.x, origem.y + esp, origem.z + esp)
+        )
+        return externo.cut(interno)
+
+    # Ordena as fileiras por Y para identificar lado traseiro (corredor quente)
+    ys_ordenados = sorted(fileiras.keys())
+
+    for idx_f, cy_fileira in enumerate(ys_ordenados, start=1):
+        racks_f = sorted(fileiras[cy_fileira], key=lambda o: o.Shape.BoundBox.XMin)
+        x_ini = racks_f[0].Shape.BoundBox.XMin - 300.0   # Prolongamento de 300 mm nas pontas
+        x_fim = racks_f[-1].Shape.BoundBox.XMax + 300.0
+        comp_x = x_fim - x_ini
+
+        # ======================================================================
+        # 1. ELETROCALHA AÉREA DE DADOS (Perfil U + Vergalhões de Suspensão)
+        # ======================================================================
+        y_calha = cy_fileira - (CALHA_LARGURA_MM / 2.0)
+        forma_calha = criar_perfil_u(
+            comp_x, CALHA_LARGURA_MM, CALHA_ALTURA_MM, CALHA_ESP_CHAPA_MM,
+            App.Vector(x_ini, y_calha, z_calha)
+        )
+
+        # Adiciona tirantes verticais de fixação ao teto a cada 1.500 mm
+        x_tir = x_ini + 150.0
+        while x_tir <= x_fim - 150.0:
+            t1 = Part.makeCylinder(5.0, 600.0, App.Vector(x_tir, y_calha + 15.0, z_calha))
+            t2 = Part.makeCylinder(5.0, 600.0, App.Vector(x_tir, y_calha + CALHA_LARGURA_MM - 15.0, z_calha))
+            forma_calha = forma_calha.fuse(t1).fuse(t2)
+            x_tir += 1500.0
+
+        obj_calha = doc.addObject("Part::Feature", f"Eletrocalha_Dados_F{idx_f:02d}")
+        obj_calha.Shape = forma_calha
+        obj_calha.addProperty("App::PropertyString", "IfcClass", "BIM_Infra", "Classe IFC").IfcClass = "IfcCableCarrierSegment"
+        if App.GuiUp:
+            obj_calha.ViewObject.ShapeColor = (0.10, 0.55, 0.85)  # Azul telecom/dados
+        grupo_calhas.addObject(obj_calha)
+        total_calha_m += comp_x / 1000.0
+
+        # ======================================================================
+        # 2. ELETRODUTOS REDUNDANTES (CIRCUITO A E B) NO PLENUM DO PISO ELEVADO
+        # ======================================================================
+        # Posiciona os eletrodutos na traseira dos racks (corredor quente)
+        f_bbox = racks_f[0].Shape.BoundBox
+        # Se for a primeira fileira (mais ao sul), traseira fica em YMin; se for a segunda, fica em YMax
+        if idx_f == 1 and len(ys_ordenados) > 1:
+            y_base_duto = f_bbox.YMin + 150.0
+            direcao_y = 1.0
+        else:
+            y_base_duto = f_bbox.YMax - 150.0
+            direcao_y = -1.0
+
+        for circ_nome, offset_c, cor_duto in [
+            ("Circuito_A", 0.0, (0.85, 0.25, 0.15)),          # Vermelho/Laranja - Energia A
+            ("Circuito_B", SEPARACAO_CIRCUITOS_MM, (0.20, 0.65, 0.30))  # Verde - Energia B
+        ]:
+            y_tronco = y_base_duto + (offset_c * direcao_y)
+            raio = DIAM_ELETRODUTO_MM / 2.0
+
+            # Tronco principal longitudinal no plenum
+            tronco = Part.makeCylinder(
+                raio, comp_x,
+                App.Vector(x_ini, y_tronco, z_eletroduto),
+                App.Vector(1, 0, 0)
+            )
+
+            # Derivações verticais subindo do plenum até a base traseira de cada rack
+            altura_subida = (z_piso + 50.0) - z_eletroduto
+            for r in racks_f:
+                rx_centro = r.Shape.BoundBox.Center.x + (-60.0 if circ_nome == "Circuito_A" else 60.0)
+                subida = Part.makeCylinder(
+                    raio * 0.85, altura_subida,
+                    App.Vector(rx_centro, y_tronco, z_eletroduto),
+                    App.Vector(0, 0, 1)
+                )
+                tronco = tronco.fuse(subida)
+                total_eletroduto_m += altura_subida / 1000.0
+                qtd_subidas += 1
+
+            obj_duto = doc.addObject("Part::Feature", f"Eletroduto_{circ_nome}_F{idx_f:02d}")
+            obj_duto.Shape = tronco
+            obj_duto.addProperty("App::PropertyString", "IfcClass", "BIM_Infra", "Classe IFC").IfcClass = "IfcCableCarrierSegment"
+            if App.GuiUp:
+                obj_duto.ViewObject.ShapeColor = cor_duto
+            grupo_dutos.addObject(obj_duto)
+            total_eletroduto_m += comp_x / 1000.0
+
+    # ==========================================================================
+    # 3. PLANILHA DE QUANTITATIVO DE INFRAESTRUTURA (BOM)
+    # ==========================================================================
+    sheet = doc.getObject("Quantitativo_Infra_Eletrica") or doc.addObject("Spreadsheet::Sheet", "Quantitativo_Infra_Eletrica")
+    sheet.set("A1", "INFRAESTRUTURA DE CABEAMENTO E FORCA (TIA-942)")
+    sheet.set("A2", "Item")
+    sheet.set("B2", "Especificacao")
+    sheet.set("C2", "Unidade")
+    sheet.set("D2", "Quantidade")
+
+    sheet.set("A3", "Eletrocalha Perfurada Dados")
+    sheet.set("B3", f"{CALHA_LARGURA_MM:.0f}x{CALHA_ALTURA_MM:.0f} mm (Aerea)")
+    sheet.set("C3", "m")
+    sheet.set("D3", f"{total_calha_m:.2f}")
+
+    sheet.set("A4", "Eletroduto Forca A+B (Plenum)")
+    sheet.set("B4", f"DN {DIAM_ELETRODUTO_MM:.0f} mm (Redundante)")
+    sheet.set("C4", "m")
+    sheet.set("D4", f"{total_eletroduto_m:.2f}")
+
+    sheet.set("A5", "Derivacoes / Subidas p/ Racks")
+    sheet.set("B5", "Entrada inferior PDUs (A+B)")
+    sheet.set("C5", "un")
+    sheet.set("D5", str(qtd_subidas))
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"Infraestrutura gerada: {total_calha_m:.2f} m de eletrocalha aérea | "
+        f"{total_eletroduto_m:.2f} m de eletrodutos (Circuitos A+B) com {qtd_subidas} subidas.\n"
+    )
+    

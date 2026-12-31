@@ -1,0 +1,143 @@
+import FreeCAD as App
+import Part
+import math
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE PROJETO - ZONA 3 (INTERTRAVAMENTO, CONTENÇÃO E DAMPERS NFPA)
+# ==============================================================================
+TEMPO_DESCARGA_S = 10.0         # Máximo NFPA 2001 (10s para agentes halocarbonos)
+PRESSAO_MAX_PAREDE_PA = 250.0   # Limite estrutural de divisórias/alvenaria (Pa)
+CAPACIDADE_CILINDRO_KG = 80.0   # Capacidade nominal por cilindro (kg)
+PROFUNDIDADE_DAMPER_MM = 220.0  # Comprimento da carcaça do damper corta-fogo (mm)
+
+sel = App.Gui.Selection.getSelection()
+if not sel:
+    App.Console.PrintError("Selecione pelo menos uma parede limitadora (e os dutos de ar que a atravessam).\n")
+else:
+    paredes = []
+    dutos = []
+
+    # Separa automaticamente paredes e dutos na seleção
+    for obj in sel:
+        ifc_type = getattr(obj, "IfcType", "")
+        nome_lower = obj.Name.lower() + " " + obj.Label.lower()
+        if "wall" in ifc_type.lower() or "wall" in nome_lower or "parede" in nome_lower:
+            paredes.append(obj)
+        else:
+            # Qualquer outro sólido/objeto selecionado (Duct, Pipe, Part, Extrude) é tratado como duto
+            if hasattr(obj, "Shape") and not obj.Shape.isNull():
+                dutos.append(obj)
+
+    if not paredes:
+        App.Console.PrintError("Nenhuma parede identificada na seleção. Selecione as paredes limitadoras.\n")
+    else:
+        parede_principal = paredes[0]
+        p_bbox = parede_principal.Shape.BoundBox
+        z_piso = p_bbox.ZMin
+
+        # Lê massa total de gás da planilha NFPA (ou usa 100 kg como fallback)
+        sheet = doc.getObject("Calc_Incendio_NFPA")
+        massa_total_kg = float(sheet.get("E7")) if (sheet and sheet.get("E7")) else 100.0
+        n_cilindros = max(1, math.ceil(massa_total_kg / CAPACIDADE_CILINDRO_KG))
+
+        # Dimensionamento da Veneziana de Alívio de Sobrepressão
+        vazao_descarga_m3s = (massa_total_kg * 0.072) / TEMPO_DESCARGA_S
+        vel_alivio = math.sqrt((2.0 * PRESSAO_MAX_PAREDE_PA) / 1.2)
+        area_veneziana_m2 = vazao_descarga_m3s / (0.65 * vel_alivio)
+        lado_veneziana_mm = max(300.0, math.sqrt(area_veneziana_m2) * 1000.0)
+
+        grupo_z3 = doc.addObject("App::DocumentObjectGroup", "Incendio_Zona3_Intertravamento")
+
+        cx = p_bbox.Center.x
+        cy = p_bbox.Center.y
+
+        # 1. Veneziana de Alívio de Sobrepressão
+        veneziana = Part.makeBox(
+            lado_veneziana_mm, 250.0, lado_veneziana_mm,
+            App.Vector(cx - lado_veneziana_mm / 2.0, cy - 125.0, z_piso + 2400.0)
+        )
+        obj_ven = doc.addObject("Part::Feature", "Veneziana_Alivio_Sobrepressao")
+        obj_ven.Shape = veneziana
+        if App.GuiUp:
+            obj_ven.ViewObject.ShapeColor = (0.30, 0.35, 0.45)
+        grupo_z3.addObject(obj_ven)
+
+        # 2. Banco de Cilindros de Agente Limpo
+        for c in range(n_cilindros):
+            offset_x = (c - (n_cilindros - 1) / 2.0) * 420.0
+            cil = Part.makeCylinder(160.0, 1500.0, App.Vector(cx + offset_x, cy + 350.0, z_piso))
+            obj_cil = doc.addObject("Part::Feature", f"Cilindro_AgenteLimpo_{c+1:02d}")
+            obj_cil.Shape = cil
+            if App.GuiUp:
+                obj_cil.ViewObject.ShapeColor = (0.85, 0.10, 0.10)
+            grupo_z3.addObject(obj_cil)
+
+        # 3. Acionador Manual, Botão de Aborte e Sirene Audiovisual
+        x_botoes = p_bbox.XMin + 300.0
+        acionador = Part.makeBox(120.0, 80.0, 120.0, App.Vector(x_botoes, cy - 160.0, z_piso + 1200.0))
+        aborte = Part.makeBox(120.0, 80.0, 120.0, App.Vector(x_botoes + 180.0, cy - 160.0, z_piso + 1200.0))
+        sirene = Part.makeBox(150.0, 80.0, 150.0, App.Vector(x_botoes + 90.0, cy - 160.0, z_piso + 2200.0))
+
+        for nome, forma, cor in [
+            ("Acionador_Manual_Descarga", acionador, (0.90, 0.10, 0.10)),
+            ("Botao_Aborte_NFPA2001", aborte, (0.95, 0.80, 0.10)),
+            ("Sirene_Estrobo_Audiovisual", sirene, (0.95, 0.25, 0.10)),
+        ]:
+            o = doc.addObject("Part::Feature", nome)
+            o.Shape = forma
+            if App.GuiUp:
+                o.ViewObject.ShapeColor = cor
+            grupo_z3.addObject(o)
+
+        # ======================================================================
+        # 4. DETECÇÃO AUTOMÁTICA DE TRAVESSIAS E INSERÇÃO DE DAMPERS CORTA-FOGO
+        # ======================================================================
+        qtd_dampers = 0
+        for duto in dutos:
+            for parede in paredes:
+                intersecao = duto.Shape.common(parede.Shape)
+                # Verifica se há volume ou face de interseção real entre o duto e a parede
+                if intersecao.Volume > 100.0 or intersecao.Area > 100.0:
+                    ib = intersecao.BoundBox
+                    c_int = ib.Center
+
+                    # Identifica a orientação da parede para alinhar a profundidade do damper
+                    w_bbox = parede.Shape.BoundBox
+                    parede_eixo_x = w_bbox.XLength >= w_bbox.YLength  # Parede corre ao longo de X (duto cruza em Y)
+
+                    if parede_eixo_x:
+                        dim_x = ib.XLength + 40.0  # Flange +20mm de cada lado
+                        dim_y = max(ib.YLength, PROFUNDIDADE_DAMPER_MM)
+                        dim_z = ib.ZLength + 40.0
+                        # Caixa do atuador motorizado na lateral (+X)
+                        atuador = Part.makeBox(
+                            110.0, 140.0, 180.0,
+                            App.Vector(c_int.x + dim_x / 2.0, c_int.y - 70.0, c_int.z - 90.0)
+                        )
+                    else:
+                        dim_x = max(ib.XLength, PROFUNDIDADE_DAMPER_MM)
+                        dim_y = ib.YLength + 40.0
+                        dim_z = ib.ZLength + 40.0
+                        # Caixa do atuador motorizado na lateral (+Y)
+                        atuador = Part.makeBox(
+                            140.0, 110.0, 180.0,
+                            App.Vector(c_int.x - 70.0, c_int.y + dim_y / 2.0, c_int.z - 90.0)
+                        )
+
+                    carcaca = Part.makeBox(
+                        dim_x, dim_y, dim_z,
+                        App.Vector(c_int.x - dim_x / 2.0, c_int.y - dim_y / 2.0, c_int.z - dim_z / 2.0)
+                    )
+                    forma_damper = carcaca.fuse(atuador)
+
+                    qtd_dampers += 1
+                    obj_dmp = doc.addObject("Part::Feature", f"Damper_CortaFogo_Mot_{qtd_dampers:02d}")
+                    obj_dmp.Shape = forma_damper
+
+                    # Metadados BIM para quantitativo e exportação IFC
+                    obj_dmp.addProperty("App::PropertyString", "IfcClass", "BIM_Incendio", "Classe IFC").IfcClass = "IfcDamper"
+                    obj_dmp.addProperty("App::PropertyString", "TipoAtuacao", "BIM_Incendio", "Atuador").TipoAtuacao = "Motorizado 24V Fail-Safe (UL 555S)"
+                    obj_dmp.addProperty("App::
+                        

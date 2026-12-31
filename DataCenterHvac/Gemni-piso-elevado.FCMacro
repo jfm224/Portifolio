@@ -1,0 +1,122 @@
+import FreeCAD as App
+import Part
+import Draft
+
+doc = App.ActiveDocument
+sel = App.Gui.Selection.getSelectionEx()
+
+if not sel or not sel[0].SubObjects:
+    App.Console.PrintError("Selecione a face superior do piso antes de rodar a macro.\n")
+else:
+    base_face = sel[0].SubObjects[0]
+    bbox = base_face.BoundBox
+    
+    # Parâmetros da placa (em mm)
+    tile_w = 600.0
+    tile_l = 600.0
+    tile_h = 40.0
+    gap = 2.0
+    gerar_etiquetas_3d = True  # Cria texto com o número em cima de cada recorte
+    
+    step_x = tile_w + gap
+    step_y = tile_l + gap
+    area_inteira = tile_w * tile_l
+    
+    # Grupos separados para organização na árvore
+    grupo_inteiras = doc.addObject("App::DocumentObjectGroup", "Placas_Inteiras_600x600")
+    grupo_recortes = doc.addObject("App::DocumentObjectGroup", "Placas_Recortadas")
+    if gerar_etiquetas_3d:
+        grupo_tags = doc.addObject("App::DocumentObjectGroup", "Tags_Recortes")
+    
+    inteiras = []
+    recortes = []
+    
+    # Projeta a face base no plano ZMax uma única vez para ganhar desempenho
+    base_proj = base_face.copy()
+    base_proj.translate(App.Vector(0, 0, bbox.ZMax - base_face.BoundBox.ZMin))
+    
+    x = bbox.XMin
+    while x < bbox.XMax:
+        y = bbox.YMin
+        while y < bbox.YMax:
+            placa_2d = Part.makePlane(tile_w, tile_l, App.Vector(x, y, bbox.ZMax))
+            intersecao = placa_2d.common(base_proj)
+            
+            if intersecao.Area > 1.0:
+                is_inteira = abs(intersecao.Area - area_inteira) < 1.0
+                if is_inteira:
+                    inteiras.append(intersecao)
+                else:
+                    recortes.append(intersecao)
+            y += step_y
+        x += step_x
+
+    # 1. Cria os sólidos das placas inteiras (sem poluir a planilha)
+    for i, face in enumerate(inteiras, start=1):
+        obj = doc.addObject("Part::Feature", f"Inteira_{i:03d}")
+        obj.Shape = face.extrude(App.Vector(0, 0, tile_h))
+        grupo_inteiras.addObject(obj)
+
+    # 2. Configura a planilha consolidada
+    sheet = doc.addObject("Spreadsheet::Sheet", "Lista_de_Corte_Piso")
+    sheet.set("A1", "Item / ID")
+    sheet.set("B1", "Tipo")
+    sheet.set("C1", "Qtd")
+    sheet.set("D1", "Largura_X_mm")
+    sheet.set("E1", "Comprimento_Y_mm")
+    sheet.set("F1", "Area_Unit_m2")
+    sheet.set("G1", "Area_Total_m2")
+
+    # Linha 2: Resumo único das peças inteiras
+    qtd_int = len(inteiras)
+    area_unit_int = area_inteira / 1e6
+    sheet.set("A2", "PLACA_PADRAO")
+    sheet.set("B2", "Inteira")
+    sheet.set("C2", str(qtd_int))
+    sheet.set("D2", f"{tile_w:.1f}")
+    sheet.set("E2", f"{tile_l:.1f}")
+    sheet.set("F2", f"{area_unit_int:.4f}")
+    sheet.set("G2", f"=C2*F2")
+
+    # 3. Cria, numera e lista apenas as peças recortadas (a partir da linha 3)
+    row = 3
+    for idx, face in enumerate(recortes, start=1):
+        tag_id = f"R{idx:02d}"  # Ex: R01, R02, R03...
+        solido = face.extrude(App.Vector(0, 0, tile_h))
+        
+        obj = doc.addObject("Part::Feature", f"Recorte_{tag_id}")
+        obj.Shape = solido
+        # Destaca visualmente os recortes na viewport (cor âmbar/laranja)
+        if App.GuiUp:
+            obj.ViewObject.ShapeColor = (0.95, 0.65, 0.20)
+        grupo_recortes.addObject(obj)
+        
+        # Cria etiqueta 3D no centro de massa do recorte para facilitar a montagem em obra
+        if gerar_etiquetas_3d:
+            centro = face.CenterOfMass
+            pos_texto = App.Vector(centro.x - 40, centro.y - 20, bbox.ZMax + tile_h + 2.0)
+            txt = Draft.make_text([tag_id], placement=App.Placement(pos_texto, App.Rotation()))
+            if App.GuiUp:
+                txt.ViewObject.FontSize = 80.0
+            grupo_tags.addObject(txt)
+
+        p_bbox = face.BoundBox
+        area_m2 = face.Area / 1e6
+        
+        sheet.set(f"A{row}", tag_id)
+        sheet.set(f"B{row}", "Recorte")
+        sheet.set(f"C{row}", "1")
+        sheet.set(f"D{row}", f"{p_bbox.XLength:.1f}")
+        sheet.set(f"E{row}", f"{p_bbox.YLength:.1f}")
+        sheet.set(f"F{row}", f"{area_m2:.4f}")
+        sheet.set(f"G{row}", f"=C{row}*F{row}")
+        row += 1
+
+    # Linha final de Total Geral com fórmulas nativas da Spreadsheet
+    sheet.set(f"A{row}", "TOTAL GERAL")
+    sheet.set(f"C{row}", f"=sum(C2:C{row-1})")
+    sheet.set(f"G{row}", f"=sum(G2:G{row-1})")
+
+    doc.recompute()
+    App.Console.PrintMessage(f"Resumo: {qtd_int} inteiras (1 linha) + {len(recortes)} recortes numerados (R01..R{len(recortes):02d}).\n")
+    

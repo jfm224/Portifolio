@@ -1,0 +1,131 @@
+import FreeCAD as App
+import Part
+import Draft
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE MODULAÇÃO DOS RACKS E CORREDOR FRIO (TIA-942 / ASHRAE)
+# ==============================================================================
+RACK_LARGURA_MM = 600.0       # Alinhado 1:1 com a largura da placa (600 mm)
+RACK_PROF_MM = 1100.0         # Profundidade padrão 42U/48U (ocupa ~2 placas = 1200 mm)
+RACK_ALTURA_MM = 2000.0       # Altura padrão 42U (~2000 mm)
+POTENCIA_RACK_KW = 6.0        # Carga térmica média por rack (kW)
+
+RACKS_POR_FILEIRA = 6         # Quantidade de racks por corredor (6 racks = 3,60 m)
+PLACAS_CORREDOR_FRIO = 2      # Largura do corredor frio em placas (2 placas = 1200 mm)
+COLUNA_INICIAL_X = 2          # Índice da coluna de placas onde começa o 1º rack (margem lateral)
+LINHA_INICIAL_Y = 2           # Índice da linha de placas onde começa a Fileira A (corredor quente)
+
+PASSO_MODULO_MM = 602.0       # 600 mm placa + 2 mm junta (deve bater com o piso elevado)
+
+grupo_int = doc.getObject("Placas_Inteiras_600x600")
+grupo_rec = doc.getObject("Placas_Recortadas")
+grupo_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+
+if not grupo_int or not grupo_int.Group:
+    App.Console.PrintError("Gere primeiro o piso elevado (Placas_Inteiras_600x600) antes de posicionar os racks.\n")
+else:
+    if not grupo_perf:
+        grupo_perf = doc.addObject("App::DocumentObjectGroup", "Placas_Perfuradas_Corredor_Frio")
+
+    # 1. Detecta a origem exata da modulação do piso elevado e a cota Z superior
+    todas_placas = list(grupo_int.Group)
+    if grupo_rec:
+        todas_placas.extend(grupo_rec.Group)
+
+    x_origem = min(o.Shape.BoundBox.XMin for o in grupo_int.Group)
+    y_origem = min(o.Shape.BoundBox.YMin for o in grupo_int.Group)
+    z_piso = max(o.Shape.BoundBox.ZMax for o in grupo_int.Group)
+
+    grupo_racks = doc.addObject("App::DocumentObjectGroup", "Racks_TI_42U")
+    grupo_corredor = doc.addObject("App::DocumentObjectGroup", "Contencao_Corredor_Frio")
+
+    # Coordenadas Y alinhadas às juntas do piso elevado:
+    # Fileira A (frente apontando para +Y) -> ocupa 2 módulos (1200 mm), frente alinhada na junta
+    y_fileira_a_tras = y_origem + (LINHA_INICIAL_Y * PASSO_MODULO_MM)
+    y_corredor_inicio = y_fileira_a_tras + (2 * PASSO_MODULO_MM)  # Junta exata da frente da Fileira A
+    y_corredor_fim = y_corredor_inicio + (PLACAS_CORREDOR_FRIO * PASSO_MODULO_MM)
+    y_fileira_b_frente = y_corredor_fim  # Junta exata da frente da Fileira B (apontando para -Y)
+
+    # Recuo de 100 mm na traseira para que a face frontal encoste perfeitamente na junta do corredor frio
+    y_pos_a = y_corredor_inicio - RACK_PROF_MM
+    y_pos_b = y_fileira_b_frente
+
+    racks_criados = []
+
+    def criar_rack(nome_id, x_pos, y_pos, frente_para_mais_y=True):
+        # Corpo principal do gabinete
+        gabinete = Part.makeBox(RACK_LARGURA_MM, RACK_PROF_MM, RACK_ALTURA_MM, App.Vector(x_pos, y_pos, z_piso))
+        # Faixa azul na porta frontal para identificar visualmente a face de admissão de ar frio
+        esp_porta = 25.0
+        y_porta = (y_pos + RACK_PROF_MM - esp_porta) if frente_para_mais_y else y_pos
+        porta_fria = Part.makeBox(RACK_LARGURA_MM - 20.0, esp_porta, RACK_ALTURA_MM - 40.0, App.Vector(x_pos + 10.0, y_porta, z_piso + 20.0))
+
+        obj_r = doc.addObject("Part::Feature", nome_id)
+        obj_r.Shape = gabinete.fuse(porta_fria)
+
+        # Propriedades BIM / Térmicas
+        obj_r.addProperty("App::PropertyString", "IfcClass", "BIM_TI", "Classe IFC").IfcClass = "IfcElectricDistributionBoard"
+        obj_r.addProperty("App::PropertyFloat", "CargaTermica_kW", "BIM_TI", "Dissipação térmica (kW)").CargaTermica_kW = POTENCIA_RACK_KW
+
+        if App.GuiUp:
+            obj_r.ViewObject.ShapeColor = (0.18, 0.20, 0.24)  # Grafite escuro padrão rack
+        grupo_racks.addObject(obj_r)
+        racks_criados.append(obj_r)
+
+    # 2. Gera Fileira A e Fileira B frente a frente
+    x_inicio_fileira = x_origem + (COLUNA_INICIAL_X * PASSO_MODULO_MM)
+    x_fim_fileira = x_inicio_fileira + (RACKS_POR_FILEIRA * PASSO_MODULO_MM)
+
+    for i in range(RACKS_POR_FILEIRA):
+        rx = x_inicio_fileira + (i * PASSO_MODULO_MM)
+        criar_rack(f"Rack_A{i+1:02d}", rx, y_pos_a, frente_para_mais_y=True)
+        criar_rack(f"Rack_B{i+1:02d}", rx, y_pos_b, frente_para_mais_y=False)
+
+    # 3. Cria o volume translúcido de Contenção de Corredor Frio (Cold Aisle Containment)
+    largura_total_fileira = RACKS_POR_FILEIRA * PASSO_MODULO_MM
+    largura_corredor = PLACAS_CORREDOR_FRIO * PASSO_MODULO_MM
+    teto_contencao = Part.makeBox(
+        largura_total_fileira, largura_corredor, 40.0,
+        App.Vector(x_inicio_fileira, y_corredor_inicio, z_piso + RACK_ALTURA_MM)
+    )
+    obj_cont = doc.addObject("Part::Feature", "Teto_Contencao_Corredor_Frio")
+    obj_cont.Shape = teto_contencao
+    if App.GuiUp:
+        obj_cont.ViewObject.ShapeColor = (0.20, 0.75, 0.95)
+        obj_cont.ViewObject.Transparency = 65
+    grupo_corredor.addObject(obj_cont)
+
+    # 4. Converte automaticamente as placas do corredor frio em Placas Perfuradas
+    placas_convertidas = 0
+    for placa in list(grupo_int.Group):
+        c = placa.Shape.BoundBox.Center
+        if (x_inicio_fileira <= c.x <= x_fim_fileira) and (y_corredor_inicio <= c.y <= y_corredor_fim):
+            grupo_int.removeObject(placa)
+            grupo_perf.addObject(placa)
+            num = placa.Name.split("_")[-1]
+            placa.Label = f"Perfurada_{num}"
+            if App.GuiUp:
+                placa.ViewObject.ShapeColor = (0.15, 0.70, 0.90)
+                placa.ViewObject.Transparency = 25
+            placas_convertidas += 1
+
+    # 5. Atualiza a planilha com carga térmica total e balanço de vazão
+    carga_total_kw = len(racks_criados) * POTENCIA_RACK_KW
+    vazao_req_m3h = carga_total_kw * 180.0  # ~180 m³/h por kW (Delta T ~ 11°C)
+
+    sheet = doc.getObject("Lista_de_Corte_Piso")
+    if sheet:
+        sheet.set("C2", str(len(grupo_int.Group)))
+        sheet.set("I1", "DIMENSIONAMENTO RACKS & CLIMA")
+        sheet.set("I2", "Total de Racks")
+        sheet.set("J2", str(len(racks_criados)))
+        sheet.set("I3", "Carga Termica TI (kW)")
+        sheet.set("J3", f"{carga_total_kw:.1f}")
+        sheet.set("I4", "Vazao Requerida (m3/h)")
+        sheet.set("J4", f"{vazao_req_m3h:.0f}")
+        sheet.set("I5", "Placas Perfuradas no Corredor")
+        sheet.set("J5", str(len(grupo_perf.Group)))
+        sheet.set("I6", "Vazao Disponivel Grelhas (m3/h)")
+        

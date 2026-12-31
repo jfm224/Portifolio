@@ -1,0 +1,224 @@
+import FreeCAD as App
+import Part
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DA SUB-ESTRUTURA E MALHA SRG (TIA-942 / NBR 5410 / NR-10)
+# ==============================================================================
+ALTURA_PLENUM_MM = 600.0        # Altura livre entre a laje e a face inferior da placa
+ESP_PLACA_MM = 40.0             # Espessura da placa do piso elevado
+PASSO_MODULO_MM = 602.0         # 600 mm placa + 2 mm junta
+
+# Dimensões do Pedestal e Longarina
+DIAM_TUBO_PEDESTAL = 28.0       # Diâmetro externo do tubo do pedestal (mm)
+LADO_BASE_PEDESTAL = 100.0      # Base quadrada chumbada/colada na laje (mm)
+LADO_CABECA_CRUZ = 90.0         # Cabeça em cruz de apoio das placas (mm)
+LARG_LONGARINA = 24.0           # Largura da longarina (mm)
+ALT_LONGARINA = 30.0            # Altura da longarina (mm)
+
+# Malha de Aterramento SRG (Signal Reference Grid)
+PASSO_MALHA_SRG_MODULOS = 2     # Interliga a cada 2 módulos (~1204 mm) ou 3 módulos (~1806 mm)
+DIAM_CABO_SRG = 10.0            # Diâmetro geométrico do condutor/cordoalha de cobre nu (mm)
+
+grupo_int = doc.getObject("Placas_Inteiras_600x600")
+grupo_rec = doc.getObject("Placas_Recortadas")
+grupo_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+
+todas_placas = []
+for g in [grupo_int, grupo_rec, grupo_perf]:
+    if g and g.Group:
+        todas_placas.extend([o for o in g.Group if hasattr(o, "Shape") and not o.Shape.isNull()])
+
+if not todas_placas:
+    App.Console.PrintError("Gere primeiro as placas do piso elevado antes de criar pedestais e longarinas.\n")
+else:
+    # 1. Calcula cotas e cria uma face 2D de referência da área ocupada pelas placas
+    z_topo_placa = max(p.Shape.BoundBox.ZMax for p in todas_placas)
+    z_fundo_placa = z_topo_placa - ESP_PLACA_MM
+    z_laje = z_fundo_placa - ALTURA_PLENUM_MM
+    altura_pedestal = z_fundo_placa - z_laje
+
+    faces_placas = []
+    for p in todas_placas:
+        # Projeta a face superior de cada placa no plano da laje para testar se o nó/trecho existe
+        f_top = max(p.Shape.Faces, key=lambda f: f.BoundBox.ZMax).copy()
+        f_top.translate(App.Vector(0, 0, z_laje - f_top.BoundBox.ZMin))
+        faces_placas.append(f_top)
+
+    area_piso_2d = faces_placas[0]
+    for f in faces_placas[1:]:
+        area_piso_2d = area_piso_2d.fuse(f)
+
+    bbox = area_piso_2d.BoundBox
+
+    grupo_pedestais = doc.addObject("App::DocumentObjectGroup", "Pedestais_Piso_Elevado")
+    grupo_longarinas = doc.addObject("App::DocumentObjectGroup", "Longarinas_Stringers")
+    grupo_srg = doc.addObject("App::DocumentObjectGroup", "Malha_Aterramento_SRG")
+
+    # 2. Gera Pedestais nos nós da grade que caem dentro da área do piso elevado
+    # Gera uma grade de nós espaçada de PASSO_MODULO_MM
+    nos_x = []
+    x = bbox.XMin - PASSO_MODULO_MM
+    while x <= bbox.XMax + PASSO_MODULO_MM:
+        nos_x.append(x)
+        x += PASSO_MODULO_MM
+
+    nos_y = []
+    y = bbox.YMin - PASSO_MODULO_MM
+    while y <= bbox.YMax + PASSO_MODULO_MM:
+        nos_y.append(y)
+        y += PASSO_MODULO_MM
+
+    pedestais_pos = []
+    z_longarina = z_fundo_placa - ALT_LONGARINA
+    z_srg = z_laje + 120.0  # Cordoalha SRG suspensa/apoiada no plenum a 120 mm da laje
+
+    # Raio de tolerância (em mm) para aceitar nós na borda interna do perímetro
+    tol_borda = 40.0
+
+    for ix, nx in enumerate(nos_x):
+        for iy, ny in enumerate(nos_y):
+            ponto_teste = App.Vector(nx, ny, z_laje)
+            # Verifica distância mínima até a área do piso elevado
+            dist, _, _ = ponto_teste.distanceToShape(area_piso_2d)
+            if dist <= tol_borda:
+                # Base na laje
+                base = Part.makeBox(
+                    LADO_BASE_PEDESTAL, LADO_BASE_PEDESTAL, 12.0,
+                    App.Vector(nx - LADO_BASE_PEDESTAL / 2.0, ny - LADO_BASE_PEDESTAL / 2.0, z_laje)
+                )
+                # Haste cilíndrica
+                haste = Part.makeCylinder(
+                    DIAM_TUBO_PEDESTAL / 2.0, altura_pedestal - 22.0,
+                    App.Vector(nx, ny, z_laje + 12.0)
+                )
+                # Cabeça em cruz (duas lâminas perpendiculares) encostando sob a placa
+                cruz_x = Part.makeBox(
+                    LADO_CABECA_CRUZ, 18.0, 10.0,
+                    App.Vector(nx - LADO_CABECA_CRUZ / 2.0, ny - 9.0, z_fundo_placa - 10.0)
+                )
+                cruz_y = Part.makeBox(
+                    18.0, LADO_CABECA_CRUZ, 10.0,
+                    App.Vector(nx - 9.0, ny - LADO_CABECA_CRUZ / 2.0, z_fundo_placa - 10.0)
+                )
+
+                forma_ped = base.fuse(haste).fuse(cruz_x).fuse(cruz_y)
+                idx_p = len(pedestais_pos) + 1
+                obj_p = doc.addObject("Part::Feature", f"Pedestal_{idx_p:03d}")
+                obj_p.Shape = forma_ped
+                obj_p.addProperty("App::PropertyString", "IfcClass", "BIM_Estrutura", "Classe IFC").IfcClass = "IfcColumn"
+                if App.GuiUp:
+                    obj_p.ViewObject.ShapeColor = (0.65, 0.68, 0.72)  # Aço galvanizado
+                grupo_pedestais.addObject(obj_p)
+                pedestais_pos.append((ix, iy, nx, ny, obj_p))
+
+    # 3. Gera Longarinas horizontais (X e Y) entre pedestais adjacentes
+    set_nos = {(ix, iy): (nx, ny) for ix, iy, nx, ny, _ in pedestais_pos}
+    comp_longarinas_mm = 0.0
+    qtd_longarinas = 0
+
+    for (ix, iy), (nx, ny) in set_nos.items():
+        # Longarina ao longo de +X até o próximo nó (ix+1, iy)
+        if (ix + 1, iy) in set_nos:
+            nx2, ny2 = set_nos[(ix + 1, iy)]
+            comp = nx2 - nx
+            if 100.0 < comp <= PASSO_MODULO_MM + 5.0:
+                long_x = Part.makeBox(
+                    comp, LARG_LONGARINA, ALT_LONGARINA,
+                    App.Vector(nx, ny - LARG_LONGARINA / 2.0, z_longarina)
+                )
+                qtd_longarinas += 1
+                obj_lx = doc.addObject("Part::Feature", f"Longarina_X_{qtd_longarinas:03d}")
+                obj_lx.Shape = long_x
+                obj_lx.addProperty("App::PropertyString", "IfcClass", "BIM_Estrutura", "Classe IFC").IfcClass = "IfcBeam"
+                if App.GuiUp:
+                    obj_lx.ViewObject.ShapeColor = (0.55, 0.58, 0.62)
+                grupo_longarinas.addObject(obj_lx)
+                comp_longarinas_mm += comp
+
+        # Longarina ao longo de +Y até o próximo nó (ix, iy+1)
+        if (ix, iy + 1) in set_nos:
+            nx2, ny2 = set_nos[(ix, iy + 1)]
+            comp = ny2 - ny
+            if 100.0 < comp <= PASSO_MODULO_MM + 5.0:
+                long_y = Part.makeBox(
+                    LARG_LONGARINA, comp, ALT_LONGARINA,
+                    App.Vector(nx - LARG_LONGARINA / 2.0, ny, z_longarina)
+                )
+                qtd_longarinas += 1
+                obj_ly = doc.addObject("Part::Feature", f"Longarina_Y_{qtd_longarinas:03d}")
+                obj_ly.Shape = long_y
+                obj_ly.addProperty("App::PropertyString", "IfcClass", "BIM_Estrutura", "Classe IFC").IfcClass = "IfcBeam"
+                if App.GuiUp:
+                    obj_ly.ViewObject.ShapeColor = (0.55, 0.58, 0.62)
+                grupo_longarinas.addObject(obj_ly)
+                comp_longarinas_mm += comp
+
+    # 4. Gera Malha de Aterramento Equipotencial (SRG) em cobre nu
+    passo_srg = PASSO_MALHA_SRG_MODULOS
+    comp_srg_mm = 0.0
+    qtd_cabos_srg = 0
+    raio_srg = DIAM_CABO_SRG / 2.0
+
+    for (ix, iy), (nx, ny) in set_nos.items():
+        # Condutor SRG ao longo de +X a cada 'passo_srg' módulos
+        if ix % passo_srg == 0 and (ix + passo_srg, iy) in set_nos:
+            nx2, ny2 = set_nos[(ix + passo_srg, iy)]
+            comp = nx2 - nx
+            cabo_x = Part.makeCylinder(raio_srg, comp, App.Vector(nx, ny, z_srg), App.Vector(1, 0, 0))
+            # Rabicho vertical interligando a malha ao pedestal
+            rabicho = Part.makeCylinder(raio_srg * 0.8, z_longarina - z_srg, App.Vector(nx, ny, z_srg), App.Vector(0, 0, 1))
+            qtd_cabos_srg += 1
+            obj_sx = doc.addObject("Part::Feature", f"SRG_Cabo_X_{qtd_cabos_srg:03d}")
+            obj_sx.Shape = cabo_x.fuse(rabicho)
+            obj_sx.addProperty("App::PropertyString", "IfcClass", "BIM_Aterramento", "Classe IFC").IfcClass = "IfcCableSegment"
+            if App.GuiUp:
+                obj_sx.ViewObject.ShapeColor = (0.82, 0.45, 0.20)  # Cor cobre
+            grupo_srg.addObject(obj_sx)
+            comp_srg_mm += comp + max(0.0, z_longarina - z_srg)
+
+        # Condutor SRG ao longo de +Y a cada 'passo_srg' módulos
+        if iy % passo_srg == 0 and (ix, iy + passo_srg) in set_nos:
+            nx2, ny2 = set_nos[(ix, iy + passo_srg)]
+            comp = ny2 - ny
+            cabo_y = Part.makeCylinder(raio_srg, comp, App.Vector(nx, ny, z_srg), App.Vector(0, 1, 0))
+            qtd_cabos_srg += 1
+            obj_sy = doc.addObject("Part::Feature", f"SRG_Cabo_Y_{qtd_cabos_srg:03d}")
+            obj_sy.Shape = cabo_y
+            obj_sy.addProperty("App::PropertyString", "IfcClass", "BIM_Aterramento", "Classe IFC").IfcClass = "IfcCableSegment"
+            if App.GuiUp:
+                obj_sy.ViewObject.ShapeColor = (0.82, 0.45, 0.20)  # Cor cobre
+            grupo_srg.addObject(obj_sy)
+            comp_srg_mm += comp
+
+    # 5. Atualiza ou cria planilha de quantitativo estrutural e de aterramento
+    sheet = doc.getObject("Quantitativo_Estrutura_Plenum") or doc.addObject("Spreadsheet::Sheet", "Quantitativo_Estrutura_Plenum")
+    sheet.set("A1", "SUB-ESTRUTURA E ATERRAMENTO SRG (PLENUM)")
+    sheet.set("A2", "Componente")
+    sheet.set("B2", "Especificacao")
+    sheet.set("C2", "Unidade")
+    sheet.set("D2", "Quantidade")
+
+    sheet.set("A3", "Pedestais (Cruzetas)")
+    sheet.set("B3", f"Altura {altura_pedestal:.0f} mm / Base {LADO_BASE_PEDESTAL:.0f}x{LADO_BASE_PEDESTAL:.0f} mm")
+    sheet.set("C3", "un")
+    sheet.set("D3", str(len(pedestais_pos)))
+
+    sheet.set("A4", "Longarinas (Stringers)")
+    sheet.set("B4", f"Perfil {LARG_LONGARINA:.0f}x{ALT_LONGARINA:.0f} mm (X + Y)")
+    sheet.set("C4", "m")
+    sheet.set("D4", f"{comp_longarinas_mm / 1000.0:.2f}")
+
+    sheet.set("A5", "Malha SRG (Cobre Nu)")
+    sheet.set("B5", f"Malha a cada {PASSO_MALHA_SRG_MODULOS} modulos + derivacoes")
+    sheet.set("C5", "m")
+    sheet.set("D5", f"{comp_srg_mm / 1000.0:.2f}")
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"Sub-estrutura concluída: {len(pedestais_pos)} pedestais | "
+        f"{comp_longarinas_mm/1000.0:.2f} m de longarinas | "
+        f"{comp_srg_mm/1000.0:.2f} m de malha SRG.\n"
+    )
+    

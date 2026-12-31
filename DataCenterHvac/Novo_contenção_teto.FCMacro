@@ -1,0 +1,72 @@
+import FreeCAD as App
+import Part
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE AJUSTE DA CONTENÇÃO (EM MM)
+# ==============================================================================
+ALTURA_RACK_MM = 2000.0       # Altura do topo dos racks acima do piso (base do teto de contenção)
+ESPESSURA_TETO_MM = 40.0      # Espessura da chapa/painel do teto de contenção
+FOLGA_LATERAL_MM = 0.0        # Ex: 0.0 para bater cravado nas placas; 50.0 para folga extra
+
+obj_cont = doc.getObject("Teto_Contencao_Corredor_Frio")
+sel = App.Gui.Selection.getSelection()
+
+def coletar_shapes_da_selecao(selecao):
+    """Coleta shapes válidos tanto de objetos quanto de grupos selecionados."""
+    shapes = []
+    for item in selecao:
+        if hasattr(item, "Shape") and not item.Shape.isNull():
+            shapes.append(item.Shape)
+        elif hasattr(item, "Group"):  # App::DocumentObjectGroup
+            for filho in item.Group:
+                if hasattr(filho, "Shape") and not filho.Shape.isNull():
+                    shapes.append(filho.Shape)
+    return shapes
+
+shapes_sel = coletar_shapes_da_selecao(sel)
+
+# Se não houver seleção válida, tenta usar as placas perfuradas já criadas
+if not shapes_sel:
+    g_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+    if g_perf and g_perf.Group:
+        shapes_sel = coletar_shapes_da_selecao([g_perf])
+
+if shapes_sel:
+    bb = Part.makeCompound(shapes_sel).BoundBox
+    x_pos = bb.XMin - FOLGA_LATERAL_MM
+    y_pos = bb.YMin - FOLGA_LATERAL_MM
+    z_pos = bb.ZMax + ALTURA_RACK_MM
+
+    larg_x = bb.XLength + (2.0 * FOLGA_LATERAL_MM)
+    prof_y = bb.YLength + (2.0 * FOLGA_LATERAL_MM)
+
+    nova_forma = Part.makeBox(larg_x, prof_y, ESPESSURA_TETO_MM, App.Vector(x_pos, y_pos, z_pos))
+
+    if obj_cont is None:
+        obj_cont = doc.addObject("Part::Feature", "Teto_Contencao_Corredor_Frio")
+
+    obj_cont.Shape = nova_forma
+    if App.GuiUp:
+        obj_cont.ViewObject.ShapeColor = (0.20, 0.75, 0.95)
+        obj_cont.ViewObject.Transparency = 65
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"Contenção atualizada pela seleção: {larg_x:.1f} x {prof_y:.1f} x {ESPESSURA_TETO_MM:.1f} mm em Z={z_pos:.1f} mm.\n"
+    )
+
+elif obj_cont and hasattr(obj_cont, "Shape") and not obj_cont.Shape.isNull():
+    # Fallback: mantém a posição X/Y/Z atual do objeto e aplica novas dimensões
+    bb_atual = obj_cont.Shape.BoundBox
+    pos_atual = App.Vector(bb_atual.XMin, bb_atual.YMin, bb_atual.ZMin)
+    obj_cont.Shape = Part.makeBox(3612.0, 1204.0, ESPESSURA_TETO_MM, pos_atual)
+    doc.recompute()
+    App.Console.PrintMessage("Contenção redimensionada mantendo a posição atual.\n")
+
+else:
+    App.Console.PrintError(
+        "Selecione placas do piso elevado (inteiras, recortadas ou perfuradas) ou gere o piso antes de rodar.\n"
+    )
+    

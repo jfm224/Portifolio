@@ -1,0 +1,86 @@
+import FreeCAD as App
+import Part
+import math
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE PROJETO - ZONA 2 (PLENUM / ENTREFURRO DO PISO ELEVADO)
+# ==============================================================================
+ALTURA_PLENUM_MM = 600.0      # Altura livre entre a laje e a base da placa (mm)
+AGENTE = "FK-5-1-12"
+CONCENTRACAO_PCT = 5.3
+TEMP_MIN_C = 18.0             # Plenum costuma operar mais frio que a sala
+COBERTURA_BICO_PLENUM_M = 5.0 # Espaçamento menor devido à obstrução de eletrocalhas
+
+grupo_int = doc.getObject("Placas_Inteiras_600x600")
+grupo_rec = doc.getObject("Placas_Recortadas")
+grupo_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+
+shapes = []
+for g in [grupo_int, grupo_rec, grupo_perf]:
+    if g:
+        shapes.extend([o.Shape for o in g.Group])
+
+if not shapes:
+    App.Console.PrintError("Gere primeiro as placas do piso elevado antes de rodar a Zona 2.\n")
+else:
+    comp = Part.makeCompound(shapes)
+    bbox = comp.BoundBox
+    z_laje = bbox.ZMin - ALTURA_PLENUM_MM
+    z_meio_plenum = z_laje + (ALTURA_PLENUM_MM * 0.5)
+    area_m2 = sum(s.Area for s in shapes) / 2e6
+    vol_plenum_m3 = area_m2 * (ALTURA_PLENUM_MM / 1000.0)
+
+    S = (0.0664 + 0.0002741 * TEMP_MIN_C) if AGENTE == "FK-5-1-12" else (0.1269 + 0.0005131 * TEMP_MIN_C)
+    massa_z2_kg = (vol_plenum_m3 / S) * (CONCENTRACAO_PCT / (100.0 - CONCENTRACAO_PCT))
+
+    grupo_z2 = doc.addObject("App::DocumentObjectGroup", "Incendio_Zona2_Plenum")
+
+    # 1. Bicos Difusores Horizontais sob o Piso Elevado
+    step_b = COBERTURA_BICO_PLENUM_M * 1000.0
+    nx = max(1, math.ceil(bbox.XLength / step_b))
+    ny = max(1, math.ceil(bbox.YLength / step_b))
+    dx = bbox.XLength / nx
+    dy = bbox.YLength / ny
+
+    qtd_bicos_z2 = 0
+    for i in range(nx):
+        for j in range(ny):
+            bx = bbox.XMin + (i + 0.5) * dx
+            by = bbox.YMin + (j + 0.5) * dy
+            # Bico horizontal (eixo X) montado próximo à laje
+            bico_h = Part.makeCylinder(35.0, 140.0, App.Vector(bx - 70.0, by, z_meio_plenum), App.Vector(1, 0, 0))
+            obj_b = doc.addObject("Part::Feature", f"Difusor_Plenum_Z2_{qtd_bicos_z2+1:02d}")
+            obj_b.Shape = bico_h
+            if App.GuiUp:
+                obj_b.ViewObject.ShapeColor = (0.75, 0.10, 0.30)  # Bordô para diferenciar da Zona 1
+            grupo_z2.addObject(obj_b)
+            qtd_bicos_z2 += 1
+
+    # 2. Tubo de Aspiração VESDA Inferior (fixado sob as longarinas/pedestais)
+    z_vesda_inf = bbox.ZMin - 80.0
+    tubo_plenum = Part.makeCylinder(12.5, bbox.XLength - 400.0, App.Vector(bbox.XMin + 200.0, bbox.Center.y, z_vesda_inf), App.Vector(1, 0, 0))
+    obj_v2 = doc.addObject("Part::Feature", "VESDA_Z2_Plenum")
+    obj_v2.Shape = tubo_plenum
+    if App.GuiUp:
+        obj_v2.ViewObject.ShapeColor = (0.95, 0.55, 0.15)
+    grupo_z2.addObject(obj_v2)
+
+    # Atualiza a planilha NFPA com os dados da Zona 2 e o Banco Total de Cilindros
+    sheet = doc.getObject("Calc_Incendio_NFPA") or doc.addObject("Spreadsheet::Sheet", "Calc_Incendio_NFPA")
+    sheet.set("D1", "ZONA 2 - PLENUM PISO ELEVADO")
+    sheet.set("D2", "Altura Plenum (m)")
+    sheet.set("E2", f"{ALTURA_PLENUM_MM/1000.0:.2f}")
+    sheet.set("D3", "Volume Plenum Z2 (m3)")
+    sheet.set("E3", f"{vol_plenum_m3:.2f}")
+    sheet.set("D4", "Massa Agente Z2 (kg)")
+    sheet.set("E4", f"{massa_z2_kg:.2f}")
+    sheet.set("D5", "Qtd Bicos Plenum Z2")
+    sheet.set("E5", str(qtd_bicos_z2))
+    sheet.set("D7", "BANCO DE CILINDROS TOTAL (Z1+Z2)")
+    sheet.set("E7", "=B7+E4")
+
+    doc.recompute()
+    App.Console.PrintMessage(f"Zona 2 (Plenum) gerada: {vol_plenum_m3:.2f} m³ | {massa_z2_kg:.2f} kg | {qtd_bicos_z2} bicos.\n")
+    

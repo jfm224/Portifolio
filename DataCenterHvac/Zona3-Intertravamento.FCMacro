@@ -1,0 +1,90 @@
+import FreeCAD as App
+import Part
+import math
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DE PROJETO - ZONA 3 (INTERTRAVAMENTO E CONTENÇÃO NFPA 2001)
+# ==============================================================================
+TEMPO_DESCARGA_S = 10.0         # Máximo permitido pela NFPA 2001 (10s para halocarbonos)
+PRESSAO_MAX_PAREDE_PA = 250.0   # Limite estrutural típico de divisórias drywall/alvenaria (Pa)
+CAPACIDADE_CILINDRO_KG = 80.0   # Cilindro padrão (ex: 80 kg ou 120 kg)
+
+sel = App.Gui.Selection.getSelection()
+if not sel:
+    App.Console.PrintError("Selecione a parede onde serão instalados o alívio de pressão e os cilindros.\n")
+else:
+    parede = sel[0]
+    p_bbox = parede.Shape.BoundBox
+    z_piso = p_bbox.ZMin
+
+    # Lê massa total de gás da planilha (ou usa padrão 100 kg se não existir)
+    sheet = doc.getObject("Calc_Incendio_NFPA")
+    massa_total_kg = float(sheet.get("E7")) if (sheet and sheet.get("E7")) else 100.0
+    n_cilindros = max(1, math.ceil(massa_total_kg / CAPACIDADE_CILINDRO_KG))
+
+    # Estimativa de área livre da veneziana de alívio de sobrepressão (m²)
+    # Vazão volumétrica média na descarga em 10s (S ~ 0.072 m³/kg para FK-5-1-12)
+    vazao_descarga_m3s = (massa_total_kg * 0.072) / TEMPO_DESCARGA_S
+    # Fator de descarga de veneziana gravitacional (~0.65) e v = sqrt(2 * dP / rho_ar)
+    vel_alivio = math.sqrt((2.0 * PRESSAO_MAX_PAREDE_PA) / 1.2)
+    area_veneziana_m2 = vazao_descarga_m3s / (0.65 * vel_alivio)
+    lado_veneziana_mm = max(300.0, math.sqrt(area_veneziana_m2) * 1000.0)
+
+    grupo_z3 = doc.addObject("App::DocumentObjectGroup", "Incendio_Zona3_Intertravamento")
+
+    # Ponto de referência no centro da parede selecionada
+    cx = p_bbox.Center.x
+    cy = p_bbox.Center.y
+
+    # 1. Veneziana de Alívio de Sobrepressão (Pressure Relief Damper) a 2.4m de altura
+    veneziana = Part.makeBox(lado_veneziana_mm, 250.0, lado_veneziana_mm, App.Vector(cx - lado_veneziana_mm/2, cy - 125.0, z_piso + 2400.0))
+    obj_ven = doc.addObject("Part::Feature", "Veneziana_Alivio_Sobrepressao")
+    obj_ven.Shape = veneziana
+    if App.GuiUp:
+        obj_ven.ViewObject.ShapeColor = (0.30, 0.35, 0.45)
+    grupo_z3.addObject(obj_ven)
+
+    # 2. Banco de Cilindros de Agente Limpo + Manifold (posicionados junto à parede)
+    for c in range(n_cilindros):
+        offset_x = (c - (n_cilindros - 1) / 2.0) * 420.0
+        cil = Part.makeCylinder(160.0, 1500.0, App.Vector(cx + offset_x, cy + 350.0, z_piso))
+        obj_cil = doc.addObject("Part::Feature", f"Cilindro_AgenteLimpo_{c+1:02d}")
+        obj_cil.Shape = cil
+        if App.GuiUp:
+            obj_cil.ViewObject.ShapeColor = (0.85, 0.10, 0.10)
+        grupo_z3.addObject(obj_cil)
+
+    # 3. Conjunto Acionador Manual (1.20m) + Botão de Aborte (1.20m) + Sirene/Estrobo (2.20m)
+    x_botoes = p_bbox.XMin + 300.0
+    acionador = Part.makeBox(120.0, 80.0, 120.0, App.Vector(x_botoes, cy - 160.0, z_piso + 1200.0))
+    aborte = Part.makeBox(120.0, 80.0, 120.0, App.Vector(x_botoes + 180.0, cy - 160.0, z_piso + 1200.0))
+    sirene = Part.makeBox(150.0, 80.0, 150.0, App.Vector(x_botoes + 90.0, cy - 160.0, z_piso + 2200.0))
+
+    for nome, forma, cor in [
+        ("Acionador_Manual_Descarga", acionador, (0.90, 0.10, 0.10)),
+        ("Botao_Aborte_NFPA2001", aborte, (0.95, 0.80, 0.10)),
+        ("Sirene_Estrobo_Audiovisual", sirene, (0.95, 0.25, 0.10)),
+    ]:
+        o = doc.addObject("Part::Feature", nome)
+        o.Shape = forma
+        if App.GuiUp:
+            o.ViewObject.ShapeColor = cor
+        grupo_z3.addObject(o)
+
+    # Registra na planilha NFPA
+    if sheet:
+        sheet.set("G1", "ZONA 3 - INTERTRAVAMENTO E ALIVIO")
+        sheet.set("G2", "Qtd Cilindros")
+        sheet.set("H2", str(n_cilindros))
+        sheet.set("G3", "Area Livre Veneziana (m2)")
+        sheet.set("H3", f"{area_veneziana_m2:.3f}")
+        sheet.set("G4", "Dimensao Veneziana (mm)")
+        sheet.set("H4", f"{lado_veneziana_mm:.0f} x {lado_veneziana_mm:.0f}")
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"Zona 3 gerada: {n_cilindros} cilindro(s) | Veneziana de alívio {lado_veneziana_mm:.0f}x{lado_veneziana_mm:.0f} mm.\n"
+    )
+    

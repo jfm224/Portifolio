@@ -1,0 +1,110 @@
+import FreeCAD as App
+
+doc = App.ActiveDocument
+
+# ==============================================================================
+# PARÂMETROS DA PLACA PERFURADA (INSUFLAMENTO)
+# ==============================================================================
+AREA_LIVRE_PCT = 50.0       # Percentual de área aberta da grelha (ex: 25%, 50%, 55%)
+VAZAO_UNIT_M3H = 850.0      # Vazão nominal por placa a ~20 Pa de pressão no plenum (m³/h)
+COR_PERFURADA = (0.15, 0.70, 0.90)  # Azul-ciano para identificar corredor frio
+
+sel = App.Gui.Selection.getSelection()
+
+if not sel:
+    App.Console.PrintError("Selecione uma ou mais placas inteiras na viewport antes de rodar a macro.\n")
+else:
+    # 1. Localiza ou cria os grupos na árvore de objetos
+    grupo_inteiras = doc.getObject("Placas_Inteiras_600x600")
+    grupo_perf = doc.getObject("Placas_Perfuradas_Corredor_Frio")
+    if not grupo_perf:
+        grupo_perf = doc.addObject("App::DocumentObjectGroup", "Placas_Perfuradas_Corredor_Frio")
+
+    convertidas = 0
+    for obj in sel:
+        # Aceita apenas placas inteiras (evita converter recortes de canto por engano)
+        if obj.Name.startswith("Inteira_") or obj.Name.startswith("Perfurada_"):
+            # Move do grupo de placas cegas para o grupo de perfuradas
+            if grupo_inteiras and obj in grupo_inteiras.Group:
+                grupo_inteiras.removeObject(obj)
+            if obj not in grupo_perf.Group:
+                grupo_perf.addObject(obj)
+
+            # Renomeia o Label para fácil identificação na árvore e no IFC
+            num = obj.Name.split("_")[-1]
+            obj.Label = f"Perfurada_{num}"
+
+            # Adiciona propriedades BIM/engenharia customizadas ao objeto
+            if not hasattr(obj, "TipoPlaca"):
+                obj.addProperty("App::PropertyString", "TipoPlaca", "BIM_Climatizacao", "Tipo de placa do piso")
+            if not hasattr(obj, "AreaLivrePct"):
+                obj.addProperty("App::PropertyFloat", "AreaLivrePct", "BIM_Climatizacao", "Área livre da grelha (%)")
+            if not hasattr(obj, "VazaoNominal_m3h"):
+                obj.addProperty("App::PropertyFloat", "VazaoNominal_m3h", "BIM_Climatizacao", "Vazão de insuflamento (m³/h)")
+
+            obj.TipoPlaca = "Perfurada"
+            obj.AreaLivrePct = AREA_LIVRE_PCT
+            obj.VazaoNominal_m3h = VAZAO_UNIT_M3H
+
+            # Destaca visualmente na viewport 3D
+            if App.GuiUp:
+                obj.ViewObject.ShapeColor = COR_PERFURADA
+                obj.ViewObject.Transparency = 25  # Leve transparência para diferenciar das cegas
+
+            convertidas += 1
+
+    # 2. Atualiza automaticamente a planilha Lista_de_Corte_Piso
+    sheet = doc.getObject("Lista_de_Corte_Piso")
+    if sheet and grupo_inteiras:
+        qtd_cegas = len(grupo_inteiras.Group)
+        qtd_perf = len(grupo_perf.Group)
+
+        # Atualiza a quantidade de placas cegas na Linha 2
+        sheet.set("C2", str(qtd_cegas))
+
+        # Procura se já existe uma linha PLACA_PERFURADA; se não, insere antes do TOTAL GERAL
+        linha_perf = None
+        linha_total = None
+        for r in range(3, 500):
+            val = str(sheet.getContents(f"A{r}")).replace("'", "")
+            if val == "PLACA_PERFURADA":
+                linha_perf = r
+            elif val == "TOTAL GERAL":
+                linha_total = r
+                break
+
+        if linha_perf is None and linha_total is not None:
+            # Desloca a linha TOTAL GERAL uma posição para baixo
+            formula_c = sheet.getContents(f"C{linha_total}")
+            formula_g = sheet.getContents(f"G{linha_total}")
+            
+            sheet.set(f"A{linha_total + 1}", "TOTAL GERAL")
+            sheet.set(f"C{linha_total + 1}", f"=sum(C2:C{linha_total})")
+            sheet.set(f"G{linha_total + 1}", f"=sum(G2:G{linha_total})")
+            linha_perf = linha_total
+
+        if linha_perf is not None:
+            sheet.set(f"A{linha_perf}", "PLACA_PERFURADA")
+            sheet.set(f"B{linha_perf}", f"Grelha ({AREA_LIVRE_PCT:.0f}% livre)")
+            sheet.set(f"C{linha_perf}", str(qtd_perf))
+            sheet.set(f"D{linha_perf}", "600.0")
+            sheet.set(f"E{linha_perf}", "600.0")
+            sheet.set(f"F{linha_perf}", "0.3600")
+            sheet.set(f"G{linha_perf}", f"=C{linha_perf}*F{linha_perf}")
+
+            # Adiciona resumo aerodinâmico ao lado da tabela (Colunas I e J)
+            sheet.set("I1", "RESUMO CLIMATIZACAO")
+            sheet.set("I2", "Qtd Placas Perfuradas")
+            sheet.set("J2", f"=C{linha_perf}")
+            sheet.set("I3", "Vazao Unitaria (m3/h)")
+            sheet.set("J3", str(VAZAO_UNIT_M3H))
+            sheet.set("I4", "Vazao Total Insuflada (m3/h)")
+            sheet.set("J4", "=J2*J3")
+            sheet.set("I5", "Capacidade Termica Est. (kW)")
+            sheet.set("J5", "=J4/180")  # Base ~180 m³/h por kW (Delta T ~11°C)
+
+    doc.recompute()
+    App.Console.PrintMessage(
+        f"{convertidas} placa(s) convertida(s) para Perfurada. Vazão total estimada: {len(grupo_perf.Group) * VAZAO_UNIT_M3H:.0f} m³/h.\n"
+    )
+    
